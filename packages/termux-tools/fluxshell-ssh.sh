@@ -17,6 +17,11 @@ if [ "${1-}" = "--identity" ]; then
   [ -f "$identity" ] && [ -r "$identity" ] || { echo "Identity file unavailable"; exit 2; }
   shift 2
 fi
+jump=
+jump_identity=
+host_key_alias=
+initial_host_check=ask
+agent=0
 retry_limit=5
 keepalive=30
 connect_timeout=10
@@ -26,13 +31,18 @@ valid_number() {
 }
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --agent) agent=1; shift;;
     --retries) [ "$#" -ge 2 ] && valid_number "$2" 0 10 || exit 2; retry_limit="$2"; shift 2;;
     --keepalive) [ "$#" -ge 2 ] && valid_number "$2" 5 120 || exit 2; keepalive="$2"; shift 2;;
     --connect-timeout) [ "$#" -ge 2 ] && valid_number "$2" 3 60 || exit 2; connect_timeout="$2"; shift 2;;
+    --jump-identity) [ "$#" -ge 2 ] || exit 2; jump_identity="$2"; shift 2;;
+    --jump) [ "$#" -ge 2 ] && [ -n "$2" ] || exit 2; jump="$2"; shift 2;;
+    --host-key-alias) [ "$#" -ge 2 ] && [ -n "$2" ] || exit 2; host_key_alias="$2"; shift 2;;
+    --strict-host-key) initial_host_check=yes; shift;;
     *) break;;
   esac
 done
-if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then echo "Usage: flux-ssh [--tmux] [--identity FILE] [--retries N] [--keepalive SEC] [--connect-timeout SEC] HOST [PORT]"; exit 2; fi
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then echo "Usage: flux-ssh [--tmux] [--agent] [--identity FILE] [--retries N] [--keepalive SEC] [--connect-timeout SEC] [--jump USER@HOST:PORT] [--jump-identity FILE] [--host-key-alias ALIAS] [--strict-host-key] HOST [PORT]"; exit 2; fi
 host="$1"
 port="${2-}"
 case "$host" in ""|-*) exit 2;; esac
@@ -43,6 +53,41 @@ if [ -n "$port" ]; then
   set -- -p "$port" "$@"
 fi
 if [ -n "$identity" ]; then set -- -o IdentitiesOnly=yes -i "$identity" "$@"; fi
+if [ -n "$host_key_alias" ]; then
+  case "$host_key_alias" in *[!A-Za-z0-9_.-]*) exit 2;; esac
+  printf "%s\n" "$host_key_alias" | LC_ALL=C grep -Eq "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$" || exit 2
+  set -- -o "HostKeyAlias=$host_key_alias" "$@"
+fi
+jump_opts=
+if [ -n "$jump_identity" ]; then
+  [ -n "$jump" ] || exit 2
+  case "$jump_identity" in /*) ;; *) exit 2;; esac
+  case "$jump_identity" in *[!A-Za-z0-9_./-]*) exit 2;; esac
+  [ -f "$jump_identity" ] && [ -r "$jump_identity" ] || exit 2
+  jump_opts="-o IdentitiesOnly=yes -i $jump_identity"
+fi
+if [ "$agent" -eq 1 ]; then
+  agent_socket="${HOME:?}/.ssh/fluxshell-agent/agent.sock"
+  case "$agent_socket" in /*) ;; *) exit 2;; esac
+  case "$agent_socket" in *[!A-Za-z0-9_./-]*) exit 2;; esac
+  set -- -o "IdentityAgent=$agent_socket" "$@"
+  jump_opts="$jump_opts -o IdentityAgent=$agent_socket"
+fi
+set -- -a -o ForwardAgent=no "$@"
+if [ -n "$jump" ]; then
+  [ -n "$host_key_alias" ] || { echo "Jump requires host key alias"; exit 2; }
+  case "$jump" in *[!A-Za-z0-9_.@:-]*) exit 2;; esac
+  case "$host" in *[!A-Za-z0-9_.@-]*) exit 2;; esac
+  printf "%s\n" "$jump" | LC_ALL=C grep -Eq "^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$" || exit 2
+  printf "%s\n" "$host" | LC_ALL=C grep -Eq "^[A-Za-z0-9_][A-Za-z0-9_.-]*@[A-Za-z0-9][A-Za-z0-9.-]*$" || exit 2
+  jump_user=${jump%%@*}
+  jump_address=${jump#*@}
+  jump_host=${jump_address%:*}
+  jump_port=${jump_address##*:}
+  [ "$jump_port" -ge 1 ] && [ "$jump_port" -le 65535 ] || exit 2
+  proxy="ssh $jump_opts -F /dev/null -a -o ForwardAgent=no -o StrictHostKeyChecking=yes -o PermitLocalCommand=no -o ConnectTimeout=$connect_timeout -o ServerAliveInterval=$keepalive -o ServerAliveCountMax=3 -p $jump_port -l $jump_user -W ${host#*@}:${port:-22} $jump_host"
+  set -- -F /dev/null -a -o ForwardAgent=no -o "ProxyCommand=$proxy" "$@"
+fi
 if [ "$mode" = tmux ]; then set -- "$@" tmux new-session -A -s fluxshell; fi
 command -v ssh >/dev/null 2>&1 || { echo "Install openssh first"; exit 127; }
 FLUX_SSH_STATUS=
@@ -72,7 +117,7 @@ while :; do
   : > "$FLUX_SSH_STATE" || exit 1
   if [ "$first" -eq 1 ]; then
     publish_status connecting
-    ssh -t -o StrictHostKeyChecking=ask -o PermitLocalCommand=yes -o "$local_command" -o ServerAliveInterval="$keepalive" -o ServerAliveCountMax=3 -o ConnectTimeout="$connect_timeout" -o ConnectionAttempts=1 "$@"
+    ssh -t -o StrictHostKeyChecking="$initial_host_check" -o PermitLocalCommand=yes -o "$local_command" -o ServerAliveInterval="$keepalive" -o ServerAliveCountMax=3 -o ConnectTimeout="$connect_timeout" -o ConnectionAttempts=1 "$@"
   else
     publish_status retry_connect "$attempt" "$retry_limit"
     ssh -t -o StrictHostKeyChecking=yes -o BatchMode=no -o NumberOfPasswordPrompts=1 -o PermitLocalCommand=yes -o "$local_command" -o ServerAliveInterval="$keepalive" -o ServerAliveCountMax=3 -o ConnectTimeout="$connect_timeout" -o ConnectionAttempts=1 "$@"
